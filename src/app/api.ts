@@ -643,6 +643,40 @@ const releaseLocalLogoutBarrier = (generation: number) => {
   if (isSessionLogoutAdopted() || !clearSessionLogout(generation)) throw new ApiError('Logout is in progress. Try again after signing in.', { status: 401, code: 'AUTH_REQUIRED' });
 };
 
+const READ_RETRY_DELAYS_MS = [1000, 2000, 3000];
+const TRANSIENT_READ_STATUSES = new Set([408, 429, 502, 503, 504]);
+
+function isUpstreamHardLimit(bodyText: string): boolean {
+  // Treat markup as whitespace so adjacent elements can carry the label and
+  // code without inspecting attributes or parsing an untrusted error page.
+  const text = bodyText.replace(/<!--[\s\S]*?-->|<\/?[a-z](?:[^<>"']|"[^"]*"|'[^']*')*>|&nbsp;/gi, ' ');
+  return /\berror(?:\s+code)?(?:\s*:\s*|\s+)(?:1027|1102)\b/i.test(text);
+}
+const isBrowserOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+const retryAfterMs = (value: string | null, now: number) => {
+  const hint = value?.trim();
+  if (!hint) return 0;
+  if (/^\d+$/.test(hint)) return Number(hint) * 1000;
+  const date = /^[A-Za-z]/.test(hint) ? Date.parse(hint) : NaN;
+  return Number.isFinite(date) ? Math.max(0, date - now) : 0;
+};
+const abortReason = (signal?: AbortSignal | null) => signal?.reason ?? new DOMException('The request was aborted.', 'AbortError');
+const assertReadNotAborted = (signal?: AbortSignal | null) => {
+  if (signal?.aborted) throw abortReason(signal);
+};
+const waitForReadRetry = (delay: number, signal?: AbortSignal | null) => new Promise<void>((resolve, reject) => {
+  assertReadNotAborted(signal);
+  const abort = () => {
+    clearTimeout(timer);
+    reject(abortReason(signal));
+  };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', abort);
+    resolve();
+  }, delay);
+  signal?.addEventListener('abort', abort, { once: true });
+});
+
 async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expectedAuthEpoch?: number, responseMode: 'json' | 'blob' = 'json'): Promise<ApiResponse<T>> {
   const headers = new Headers(init?.headers);
   headers.set('Content-Type', 'application/json');
@@ -653,16 +687,81 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
   }
   if (import.meta.env.DEV && !headers.has('X-Dev-Email')) headers.set('X-Dev-Email', devEmail());
   const clearsConnectionState = path !== '/session/activity';
-  let response: Response;
-  try { response = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin' }); }
-  catch (error) {
-    if (init?.signal?.aborted) throw error;
-    const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  // The authoritative identity probe already has its own deadlines, offline
+  // fallback and retry coordinator. Keep those semantics separate.
+  // Retry GETs; HEAD has no response body and retains single-attempt handling.
+  const retryRead = method === 'GET' && path !== '/me';
+  const signal = init?.signal;
+  const generation = retryRead ? captureSessionGeneration() : undefined;
+  const retryCanDispatch = () => !isBrowserOffline() && !getSessionLogoutInProgress()
+    && (generation === undefined || isSessionGenerationCurrent(generation))
+    && (expectedAuthEpoch === undefined || isAuthEpochCurrent(expectedAuthEpoch));
+  const retryNetworkFailure = async (delay: number) => {
+    if (!retryCanDispatch()) return false;
+    await waitForReadRetry(delay, signal);
+    return retryCanDispatch();
+  };
+  const networkError = () => {
+    const browserOffline = isBrowserOffline();
     // The auth coordinator owns the ordering for its authoritative probe. A
     // /me transport failure is published only after the lifecycle has settled
     // to trusted-offline or verification-unavailable.
     if (clearsConnectionState && path !== '/me' && (expectedAuthEpoch === undefined || isAuthEpochCurrent(expectedAuthEpoch))) browserOffline ? signalOffline() : signalReconnectRequired();
-    throw new ApiError(browserOffline ? 'Network connection unavailable.' : 'Connection issue. Retry when the connection is available.', { networkFailure: true, code: 'NETWORK_ERROR', reconnectRequired: !browserOffline });
+    return new ApiError(browserOffline ? 'Network connection unavailable.' : 'Connection issue. Retry when the connection is available.', { networkFailure: true, code: 'NETWORK_ERROR', reconnectRequired: !browserOffline });
+  };
+  let response: Response;
+  let blob: Blob | undefined;
+  let body: { error?: { code?: string; message?: string } } | T | null = null;
+  let responseCode: string | undefined;
+  for (let attempt = 0; ; attempt++) {
+    const delay = retryRead ? READ_RETRY_DELAYS_MS[attempt] : undefined;
+    if (retryRead) assertReadNotAborted(signal);
+    try { response = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin' }); }
+    catch (error) {
+      if (retryRead) assertReadNotAborted(signal);
+      if (signal?.aborted || (retryRead && (error as Error | null)?.name === 'AbortError')) throw error;
+      if (delay !== undefined && await retryNetworkFailure(delay)) continue;
+      throw networkError();
+    }
+
+    if (retryRead) assertReadNotAborted(signal);
+    if (response.status === 204) break;
+    const failedAt = Date.now();
+    const shouldReadBlob = responseMode === 'blob' && response.ok && !response.redirected;
+    const bodyCopy = shouldReadBlob ? undefined : response.clone();
+    let bodyText: string | undefined;
+    try {
+      if (bodyCopy) {
+        bodyText = await bodyCopy.text();
+      } else {
+        blob = await response.blob();
+      }
+    } catch (error) {
+      if (retryRead) assertReadNotAborted(signal);
+      // Without a complete error body we cannot rule out a hard limit or
+      // interpret authentication failures. Retry only interrupted downloads
+      // or JSON reads from successful, non-redirected responses.
+      if (!retryRead || !response.ok || response.redirected
+        || (!shouldReadBlob && !response.headers.get('content-type')?.toLowerCase().includes('json'))
+        || (error as Error | null)?.name === 'AbortError') throw error;
+      if (delay !== undefined && retryAfterMs(response.headers.get('Retry-After'), Date.now()) <= delay
+        && await retryNetworkFailure(delay)) continue;
+      throw networkError();
+    }
+    if (retryRead) assertReadNotAborted(signal);
+    if (bodyText === undefined) break;
+    try { body = JSON.parse(bodyText) as { error?: { code?: string; message?: string } } | T; } catch { body = null; }
+    responseCode = body && typeof body === 'object' && 'error' in body ? (body as { error?: { code?: string } }).error?.code : undefined;
+    if (delay === undefined || !TRANSIENT_READ_STATUSES.has(response.status) || response.redirected
+      || retryAfterMs(response.headers.get('Retry-After'), failedAt) > delay || !retryCanDispatch()) break;
+    // The worker's explicit rate limiter should not be retried, even if an
+    // intermediary strips its Retry-After. The edge also emits hard limits
+    // (daily request quota / worker resource cap) as textual error pages.
+    const hardLimit = responseCode === 'RATE_LIMITED' || responseCode === 'RATE_LIMITER_UNAVAILABLE'
+      || (body === null && isUpstreamHardLimit(bodyText));
+    if (hardLimit) break;
+    await waitForReadRetry(Math.max(0, delay - (Date.now() - failedAt)), signal);
+    if (!retryCanDispatch()) break;
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -694,10 +793,6 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
      return { data: undefined as T, userId: response.headers.get('X-BillSplit-User-Id') || undefined, clerkUserId: response.headers.get('X-BillSplit-Clerk-User-Id') || undefined, headers: response.headers };
   }
 
-  const bodyText = await response.clone().text();
-  let body: { error?: { code?: string; message?: string } } | T | null = null;
-  try { body = JSON.parse(bodyText) as { error?: { code?: string; message?: string } } | T; } catch { /* handled as an auth/session response below */ }
-  const responseCode = body && typeof body === 'object' && 'error' in body ? (body as { error?: { code?: string } }).error?.code : undefined;
   // 403 is auth revocation unless the API has explicitly identified an
   // application-level error. CSRF failure is a request-integrity problem, not
   // evidence that the account or group authorization was revoked.
@@ -724,10 +819,10 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
     if (!shouldBootstrapApplicationSession && !authEvidenceRestoring && (expectedAuthEpoch === undefined || isAuthEpochCurrent(expectedAuthEpoch))) signalAuthRequired(authCode);
     throw new ApiError('Your secure session needs attention. Reconnect and check your sign-in before retrying.', { status: response.status, code: authCode });
   }
-  if (responseMode === 'blob' && response.ok) {
+  if (blob !== undefined) {
     assertTransportEpoch();
     if (clearsConnectionState && (expectedAuthEpoch === undefined || isAuthEpochCurrent(expectedAuthEpoch))) clearReconnectRequired(authoritativePath);
-    return { data: await response.blob() as T, userId: response.headers.get('X-BillSplit-User-Id') || undefined, clerkUserId: response.headers.get('X-BillSplit-Clerk-User-Id') || undefined, headers: response.headers };
+    return { data: blob as T, userId: response.headers.get('X-BillSplit-User-Id') || undefined, clerkUserId: response.headers.get('X-BillSplit-Clerk-User-Id') || undefined, headers: response.headers };
   }
   if (body === null || unexpectedFormat) {
     if (clearsConnectionState && currentTransportEpoch && !authoritativePath) signalReconnectRequired();

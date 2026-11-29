@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acceptInvitation, ApiError, api, changeScheduledExpenseStatus, clearAuthRequired, clearEverythingForLogout, completePendingAccountDeletion, convertNamedToPeerGroup, coordinateAuthBootstrap, createGroup, createGroupInvitation, createTargetedGroupInvitation, createScheduledExpense, deleteAccount, deleteClerkUserIfSupported, deleteGroup, discardInvalidPendingAccountDeletion, finalizeSuccessfulClerkSignOut, finishLocalCleanupAfterExternalProviderDeletion, getActivity, getActivityPage, getAuditEntityPage, getAuditPage, getAuthEpoch, getAuthLifecycle, getAuthState, getCategorySuggestion, getConnectionState, getExpenseDetails, getExpensePage, getExpenses, getGlobalTransactionPage, getGroup, getGroupSettlementCsvExportPage, getGroups, getGroupSplitDefaultSuggestion, getOwnerInvitations, getPendingInvitations, getScheduledExpensePage, getScheduledExpenses, getSettlementPage, getSpendingInsightSummary, getSpendingInsightTrends, getTrustedOfflineClerkUserId, hasPendingAccountDeletion, hydrateTransactionOverview, hydrateTransactions, initializeAuthLifecycle, isDefinitivelySignedOut, isMeaningfulClerkSessionTransition, leaveGroup, markAccountDeletionPending, provisionalAddRoute, recoverAfterClerkSignOutFailure, recordSessionActivity, rejectInvitation, removeGroupMember, resetForClerkSessionChange, restoreExpense, restoreSettlement, revokeForClerkSessionChange, sanitizeReturnTo, shouldRevokeForOfflineClerkUser, shouldReverifyTrustedOffline, shouldStartAuthCheck, signalConnectionChecking, subscribeAuthLifecycle, subscribeAuthState, subscribeConnectionState, transferGroupOwnership, updateGroup } from './api';
-import { getTransactionPage, getTransactions } from './api';
+import { apiBlobWithMeta, getTransactionPage, getTransactions } from './api';
 import { getBalances } from './api';
 import { getPersonalBalance } from './personal-balances';
 import { enqueueExpense } from './outbox';
@@ -33,6 +33,267 @@ beforeEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   await new Promise<void>((resolve, reject) => { const request = indexedDB.deleteDatabase(DB_NAME); request.onsuccess = () => resolve(); request.onerror = () => reject(request.error); request.onblocked = () => resolve(); });
+});
+
+describe('frontend read transport retries', () => {
+  const transient = (status: number, retryAfter?: string, code = 'UNAVAILABLE') => {
+    const response = json({ error: { code, message: 'Demo failure' } }, status);
+    if (retryAfter !== undefined) response.headers.set('Retry-After', retryAfter);
+    // Keep the real response headers/status but avoid scheduling stream
+    // machinery on the wall clock while testing retry timers.
+    vi.spyOn(response, 'clone').mockReturnValue(response);
+    return response;
+  };
+  beforeEach(() => {
+    clearSessionLogout();
+    clearAuthRequired();
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.useFakeTimers();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('retries after 1, 2, and 3 additional seconds, preserving the last error on exhaustion', async () => {
+    const fetchSpy = vi.fn()
+      .mockRejectedValueOnce(new TypeError('connection reset'))
+      .mockResolvedValueOnce(transient(502))
+      .mockResolvedValueOnce(transient(503))
+      .mockResolvedValueOnce(transient(504, undefined, 'LAST_ERROR'));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).rejects.toMatchObject({ status: 504, code: 'LAST_ERROR', message: 'Demo failure' });
+
+    for (const [index, delay] of [1000, 2000, 3000].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(fetchSpy).toHaveBeenCalledTimes(index + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(index + 2);
+    }
+    await result;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('recovers from eligible HTTP failure and accepts a Retry-After equal to the delay', async () => {
+    const fetchSpy = vi.fn().mockResolvedValueOnce(transient(429, '1')).mockResolvedValueOnce(transient(408))
+      .mockResolvedValueOnce(json({ groups: [] }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).resolves.toEqual({ groups: [] });
+    await vi.advanceTimersByTimeAsync(3000);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries a blob read without cloning or decoding the successful download', async () => {
+    const csv = new Response('amount,currency\n100,USD\n', { headers: { 'Content-Type': 'text/csv', 'X-Next-Cursor': 'next-page' } });
+    const clone = vi.spyOn(csv, 'clone');
+    const text = vi.spyOn(csv, 'text');
+    const fetchSpy = vi.fn().mockResolvedValueOnce(transient(502)).mockResolvedValueOnce(csv);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = apiBlobWithMeta('/groups/demo/export.csv');
+    await vi.advanceTimersByTimeAsync(1000);
+    const { data, headers } = await result;
+    expect(await data.text()).toBe('amount,currency\n100,USD\n');
+    expect(headers?.get('X-Next-Cursor')).toBe('next-page');
+    expect(clone).not.toHaveBeenCalled();
+    expect(text).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  const interruptedCsv = (retryAfter?: string) => {
+    const stream = new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('amount,currency\n')); },
+      pull(controller) { controller.error(new TypeError('body connection reset')); },
+    });
+    const response = new Response(stream, { headers: { 'Content-Type': 'text/csv' } });
+    if (retryAfter !== undefined) response.headers.set('Retry-After', retryAfter);
+    return response;
+  };
+
+  it('retries an interrupted 200 CSV download and clears reconnect only after the replacement stream completes', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(transient(500)));
+    await expect(api('/groups')).rejects.toMatchObject({ status: 500 });
+    expect(getConnectionState().reconnectRequired).toBe(true);
+
+    const interrupted = interruptedCsv('1');
+    const clone = vi.spyOn(interrupted, 'clone');
+    const text = vi.spyOn(interrupted, 'text');
+    let finishDownload!: () => void;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('amount,currency\n'));
+        finishDownload = () => {
+          controller.enqueue(new TextEncoder().encode('100,USD\n'));
+          controller.close();
+        };
+      },
+    });
+    const csv = new Response(stream, { headers: { 'Content-Type': 'text/csv', 'X-Next-Cursor': 'next-page' } });
+    const fetchSpy = vi.fn().mockResolvedValueOnce(interrupted).mockResolvedValueOnce(csv);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = apiBlobWithMeta('/groups/demo/export.csv');
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(getConnectionState().reconnectRequired).toBe(true);
+    finishDownload();
+    const { data, headers } = await result;
+    expect(await data.text()).toBe('amount,currency\n100,USD\n');
+    expect(headers?.get('X-Next-Cursor')).toBe('next-page');
+    expect(getConnectionState().reconnectRequired).toBe(false);
+    expect(clone).not.toHaveBeenCalled();
+    expect(text).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { retryAfter: undefined, elapsed: 6000, attempts: 4 },
+    { retryAfter: '2', elapsed: 0, attempts: 1 },
+  ])('reports an interrupted CSV as a network error after $attempts attempt(s)', async ({ retryAfter, elapsed, attempts }) => {
+    const fetchSpy = vi.fn(async () => interruptedCsv(retryAfter));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(apiBlobWithMeta('/groups/demo/export.csv')).rejects.toMatchObject({ code: 'NETWORK_ERROR', networkFailure: true });
+    await vi.advanceTimersByTimeAsync(elapsed);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(attempts);
+    expect(getConnectionState().reconnectRequired).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not retry a transient HEAD response or treat HEAD as a mutation', async () => {
+    const response = new Response(null, { status: 503 });
+    const fetchSpy = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups', { method: 'HEAD' })).rejects.toMatchObject({ status: 503, code: 'SERVER_ERROR' });
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith('/api/groups', expect.objectContaining({ method: 'HEAD' }));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  const interruptedJson = (status = 200, redirected = false) => {
+    const stream = new ReadableStream({ start(controller) { controller.error(new TypeError('body connection reset')); } });
+    const response = new Response(stream, { status, headers: { 'Content-Type': 'application/json' } });
+    Object.defineProperty(response, 'redirected', { value: redirected });
+    vi.spyOn(response, 'clone').mockReturnValue(response);
+    return response;
+  };
+
+  it('recovers from a failed JSON body stream', async () => {
+    const fetchSpy = vi.fn().mockResolvedValueOnce(interruptedJson()).mockResolvedValueOnce(json({ groups: [] }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).resolves.toEqual({ groups: [] });
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces repeated JSON stream failures as a network error after exhausting retries', async () => {
+    const fetchSpy = vi.fn(async () => interruptedJson());
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).rejects.toMatchObject({ code: 'NETWORK_ERROR', networkFailure: true });
+    await vi.advanceTimersByTimeAsync(6000);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([[200, true], [401, false], [500, false]] as const)('does not retry an interrupted body for status %s, redirected %s', async (status, redirected) => {
+    const fetchSpy = vi.fn().mockResolvedValue(interruptedJson(status, redirected));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups')).rejects.toThrow('body connection reset');
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['seconds', 'HTTP date'])('honors a longer Retry-After in %s without retrying', async (format) => {
+    const value = format === 'seconds' ? '2' : new Date(Math.floor(Date.now() / 1000) * 1000 + 3000).toUTCString();
+    const fetchSpy = vi.fn().mockResolvedValue(transient(503, value));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups')).rejects.toMatchObject({ status: 503 });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([[500, 'INTERNAL_ERROR'], [429, 'RATE_LIMITED'], [503, 'RATE_LIMITER_UNAVAILABLE']] as const)('does not retry %s %s', async (status, code) => {
+    const fetchSpy = vi.fn().mockResolvedValue(transient(status, undefined, code));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups')).rejects.toMatchObject({ status, code });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['plain text', 'error code: 1102', 'text/plain'],
+    ['HTML', '<h1><span>Error</span><span class="code">1027</span></h1>', 'text/html'],
+  ])('does not retry an identifiable upstream hard limit in %s', async (_format, body, contentType) => {
+    const response = new Response(body, { status: 503, headers: { 'Content-Type': contentType } });
+    vi.spyOn(response, 'clone').mockReturnValue(response);
+    const fetchSpy = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups')).rejects.toMatchObject({ status: 503, code: 'SERVER_ERROR' });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it('retries an HTML error page with an unrelated bare code', async () => {
+    const response = new Response('<h1 title="Error 1102">Service unavailable</h1><p>Reference: 1102</p>', {
+      status: 503, headers: { 'Content-Type': 'text/html' },
+    });
+    vi.spyOn(response, 'clone').mockReturnValue(response);
+    const fetchSpy = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(json({ groups: [] }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).resolves.toEqual({ groups: [] });
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels a queued retry without dispatching another request', async () => {
+    const controller = new AbortController();
+    const fetchSpy = vi.fn().mockRejectedValue(new TypeError('connection reset'));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups', { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort();
+    await result;
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith('/api/groups', expect.objectContaining({ signal: controller.signal }));
+  });
+
+  it('cancels with an older signal that has neither throwIfAborted nor reason', async () => {
+    const signal = Object.assign(new EventTarget(), { aborted: false });
+    const fetchSpy = vi.fn().mockRejectedValue(new TypeError('connection reset'));
+    vi.stubGlobal('fetch', fetchSpy);
+    const init = { signal: signal as unknown as AbortSignal };
+    const result = expect(api('/groups', init)).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(vi.getTimerCount()).toBe(1);
+    signal.aborted = true;
+    signal.dispatchEvent(new Event('abort'));
+    await result;
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(api('/groups', init)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it('does not replay a queued read after its auth epoch changes', async () => {
+    const fetchSpy = vi.fn().mockRejectedValue(new TypeError('connection reset'));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
+    await vi.advanceTimersByTimeAsync(100);
+    resetForClerkSessionChange(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it.each(['network', 'HTTP'])('does not retry an authenticated write after a %s failure', async (kind) => {
+    vi.useRealTimers();
+    await establishAuthenticatedMutationSession();
+    const fetchSpy = kind === 'network' ? vi.fn().mockRejectedValue(new TypeError('connection reset')) : vi.fn().mockResolvedValue(transient(503));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups', { method: 'POST', body: '{}' })).rejects.toMatchObject({ code: kind === 'network' ? 'NETWORK_ERROR' : 'UNAVAILABLE' });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
 });
 
 describe('frontend API errors and cache fallback', () => {
@@ -204,7 +465,9 @@ describe('frontend API errors and cache fallback', () => {
     const activity = recordSessionActivity();
     const groups = api('/groups');
     await vi.waitFor(() => expect(resolvers.size).toBe(2));
-    resolvers.get('/api/groups')!(json({ error: { code: 'UPSTREAM_UNAVAILABLE' } }, 503));
+    const failure = json({ error: { code: 'UPSTREAM_UNAVAILABLE' } }, 503);
+    failure.headers.set('Retry-After', '10');
+    resolvers.get('/api/groups')!(failure);
     await expect(groups).rejects.toMatchObject({ status: 503 });
     expect(getConnectionState()).toMatchObject({ status: 'connection-issue', reconnectRequired: true });
 
@@ -627,6 +890,7 @@ describe('frontend API errors and cache fallback', () => {
   });
 
   it('fails closed for a legacy cached group when the authenticated person is absent', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
     await updateGroupSnapshot('user-a', 'group-a', {
       group: { id: 'group-a', name: 'Trip', currency: 'USD', createdAt: '', updatedAt: '' },
       members: [
@@ -759,7 +1023,12 @@ describe('frontend API errors and cache fallback', () => {
     clearAuthRequired();
     vi.stubGlobal('navigator', { onLine: true });
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('connection reset'); }));
-    await expect(api('/groups')).rejects.toMatchObject({ networkFailure: true, reconnectRequired: true });
+    vi.useFakeTimers();
+    try {
+      const result = expect(api('/groups')).rejects.toMatchObject({ networkFailure: true, reconnectRequired: true });
+      await vi.advanceTimersByTimeAsync(6000);
+      await result;
+    } finally { vi.useRealTimers(); }
     expect(getAuthState().required).toBe(false);
     expect(getConnectionState()).toMatchObject({ status: 'connection-issue', reconnectRequired: true });
   });
@@ -773,7 +1042,12 @@ describe('frontend API errors and cache fallback', () => {
 
     vi.stubGlobal('navigator', { onLine: true });
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('reset'); }));
-    await expect(api('/groups')).rejects.toMatchObject({ networkFailure: true, reconnectRequired: true });
+    vi.useFakeTimers();
+    try {
+      const result = expect(api('/groups')).rejects.toMatchObject({ networkFailure: true, reconnectRequired: true });
+      await vi.advanceTimersByTimeAsync(6000);
+      await result;
+    } finally { vi.useRealTimers(); }
     expect(getConnectionState().status).toBe('connection-issue');
 
     vi.stubGlobal('fetch', vi.fn(async () => json({ error: { code: 'AUTH_REQUIRED', message: 'Sign in' } }, 401)));
@@ -788,7 +1062,7 @@ describe('frontend API errors and cache fallback', () => {
 
   it('keeps an HTML 503 as a retryable server failure rather than auth-required', async () => {
     clearAuthRequired();
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html><body>upstream unavailable</body></html>', { status: 503, headers: { 'Content-Type': 'text/html' } })));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html><body>upstream unavailable</body></html>', { status: 503, headers: { 'Content-Type': 'text/html', 'Retry-After': '10' } })));
     await expect(api('/groups')).rejects.toMatchObject({ status: 503, code: 'SERVER_ERROR', networkFailure: false });
     expect(getAuthState().required).toBe(false);
   });
@@ -911,6 +1185,7 @@ describe('frontend API errors and cache fallback', () => {
   it('retains stable server details and distinguishes network failures', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({ error: { code: 'GROUP_NOT_FOUND', message: 'No such group' } }, 404)));
     await expect(api('/groups/missing')).rejects.toMatchObject({ status: 404, code: 'GROUP_NOT_FOUND', serverMessage: 'No such group', networkFailure: false });
+    vi.stubGlobal('navigator', { onLine: false });
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('offline'); }));
     const failure = await api('/groups').catch((error) => error);
     expect(failure).toBeInstanceOf(ApiError);
@@ -918,6 +1193,7 @@ describe('frontend API errors and cache fallback', () => {
   });
 
   it('does not authorize groups from legacy split identity records when the network fails', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
     await saveVerifiedIdentity({ userId: 'user-a', email: 'a@example.com', personId: 'person-a', verifiedAt: new Date().toISOString() });
     await saveGroups({ userId: 'user-a', groups: [{ id: 'group-a', name: 'A', currency: 'USD', createdAt: '', updatedAt: '' }], cachedAt: new Date().toISOString() });
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('offline'); }));
@@ -1011,13 +1287,14 @@ describe('frontend API errors and cache fallback', () => {
 
   it('keeps filtered transaction requests on the API path instead of using the unfiltered cache', async () => {
     await updateGroupSnapshot('user-a', 'group-a', { transactions: [] });
+    vi.stubGlobal('navigator', { onLine: false });
     const fetchSpy = vi.fn(async (_request: RequestInfo | URL) => { throw new TypeError('network unavailable'); });
     vi.stubGlobal('fetch', fetchSpy);
-    await expect(getTransactionPage('group-a', { q: 'dinner', kind: 'expense' })).rejects.toThrow('Connection issue');
+    await expect(getTransactionPage('group-a', { q: 'dinner', kind: 'expense' })).rejects.toThrow('Network connection unavailable');
     expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('/api/groups/group-a/transactions?limit=25&kind=expense&q=dinner');
-    await expect(getTransactionPage('group-a', { category: 'Dining' })).rejects.toThrow('Connection issue');
+    await expect(getTransactionPage('group-a', { category: 'Dining' })).rejects.toThrow('Network connection unavailable');
     expect(String(fetchSpy.mock.calls[1]?.[0])).toContain('/api/groups/group-a/transactions?limit=25&category=Dining');
-    await expect(getTransactionPage('group-a', { kind: 'settlement', category: 'Dining' })).rejects.toThrow('Connection issue');
+    await expect(getTransactionPage('group-a', { kind: 'settlement', category: 'Dining' })).rejects.toThrow('Network connection unavailable');
     expect(String(fetchSpy.mock.calls[2]?.[0])).toContain('/api/groups/group-a/transactions?limit=25&kind=settlement');
     expect(String(fetchSpy.mock.calls[2]?.[0])).not.toContain('category=');
     await expect(getTransactions('group-a', undefined, { q: 'dinner' })).rejects.toThrow();
