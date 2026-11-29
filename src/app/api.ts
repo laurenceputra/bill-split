@@ -682,7 +682,8 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
   const clearsConnectionState = path !== '/session/activity';
   // The authoritative identity probe already has its own deadlines, offline
   // fallback and retry coordinator. Keep those semantics separate.
-  const retryRead = (method === 'GET' || method === 'HEAD') && path !== '/me';
+  // Retry GETs; HEAD has no response body and retains single-attempt handling.
+  const retryRead = method === 'GET' && path !== '/me';
   const signal = init?.signal;
   const generation = retryRead ? captureSessionGeneration() : undefined;
   const retryCanDispatch = () => !isBrowserOffline() && !getSessionLogoutInProgress()
@@ -702,6 +703,7 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
     return new ApiError(browserOffline ? 'Network connection unavailable.' : 'Connection issue. Retry when the connection is available.', { networkFailure: true, code: 'NETWORK_ERROR', reconnectRequired: !browserOffline });
   };
   let response: Response;
+  let blob: Blob | undefined;
   let body: { error?: { code?: string; message?: string } } | T | null = null;
   let responseCode: string | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -716,24 +718,31 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
     }
 
     if (retryRead) assertReadNotAborted(signal);
-    if (response.status === 204 || (responseMode === 'blob' && response.ok && !response.redirected)) break;
+    if (response.status === 204) break;
     const failedAt = Date.now();
-    const bodyCopy = response.clone();
-    let bodyText: string;
-    try { bodyText = await bodyCopy.text(); }
-    catch (error) {
+    const shouldReadBlob = responseMode === 'blob' && response.ok && !response.redirected;
+    const bodyCopy = shouldReadBlob ? undefined : response.clone();
+    let bodyText: string | undefined;
+    try {
+      if (bodyCopy) {
+        bodyText = await bodyCopy.text();
+      } else {
+        blob = await response.blob();
+      }
+    } catch (error) {
       if (retryRead) assertReadNotAborted(signal);
       // Without a complete error body we cannot rule out a hard limit or
-      // interpret authentication failures. Retry only interrupted JSON reads
-      // whose headers already identify a successful, non-redirected response.
-      if (!retryRead || responseMode !== 'json' || !response.ok || response.redirected
-        || !response.headers.get('content-type')?.toLowerCase().includes('json')
+      // interpret authentication failures. Retry only interrupted downloads
+      // or JSON reads from successful, non-redirected responses.
+      if (!retryRead || !response.ok || response.redirected
+        || (!shouldReadBlob && !response.headers.get('content-type')?.toLowerCase().includes('json'))
         || (error as Error | null)?.name === 'AbortError') throw error;
       if (delay !== undefined && retryAfterMs(response.headers.get('Retry-After'), Date.now()) <= delay
         && await retryNetworkFailure(delay)) continue;
       throw networkError();
     }
     if (retryRead) assertReadNotAborted(signal);
+    if (bodyText === undefined) break;
     try { body = JSON.parse(bodyText) as { error?: { code?: string; message?: string } } | T; } catch { body = null; }
     responseCode = body && typeof body === 'object' && 'error' in body ? (body as { error?: { code?: string } }).error?.code : undefined;
     if (delay === undefined || !TRANSIENT_READ_STATUSES.has(response.status) || response.redirected
@@ -803,10 +812,10 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
     if (!shouldBootstrapApplicationSession && !authEvidenceRestoring && (expectedAuthEpoch === undefined || isAuthEpochCurrent(expectedAuthEpoch))) signalAuthRequired(authCode);
     throw new ApiError('Your secure session needs attention. Reconnect and check your sign-in before retrying.', { status: response.status, code: authCode });
   }
-  if (responseMode === 'blob' && response.ok) {
+  if (blob !== undefined) {
     assertTransportEpoch();
     if (clearsConnectionState && (expectedAuthEpoch === undefined || isAuthEpochCurrent(expectedAuthEpoch))) clearReconnectRequired(authoritativePath);
-    return { data: await response.blob() as T, userId: response.headers.get('X-BillSplit-User-Id') || undefined, clerkUserId: response.headers.get('X-BillSplit-Clerk-User-Id') || undefined, headers: response.headers };
+    return { data: blob as T, userId: response.headers.get('X-BillSplit-User-Id') || undefined, clerkUserId: response.headers.get('X-BillSplit-Clerk-User-Id') || undefined, headers: response.headers };
   }
   if (body === null || unexpectedFormat) {
     if (clearsConnectionState && currentTransportEpoch && !authoritativePath) signalReconnectRequired();

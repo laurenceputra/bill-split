@@ -99,6 +99,76 @@ describe('frontend read transport retries', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
+  const interruptedCsv = (retryAfter?: string) => {
+    const stream = new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('amount,currency\n')); },
+      pull(controller) { controller.error(new TypeError('body connection reset')); },
+    });
+    const response = new Response(stream, { headers: { 'Content-Type': 'text/csv' } });
+    if (retryAfter !== undefined) response.headers.set('Retry-After', retryAfter);
+    return response;
+  };
+
+  it('retries an interrupted 200 CSV download and clears reconnect only after the replacement stream completes', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(transient(500)));
+    await expect(api('/groups')).rejects.toMatchObject({ status: 500 });
+    expect(getConnectionState().reconnectRequired).toBe(true);
+
+    const interrupted = interruptedCsv('1');
+    const clone = vi.spyOn(interrupted, 'clone');
+    const text = vi.spyOn(interrupted, 'text');
+    let finishDownload!: () => void;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('amount,currency\n'));
+        finishDownload = () => {
+          controller.enqueue(new TextEncoder().encode('100,USD\n'));
+          controller.close();
+        };
+      },
+    });
+    const csv = new Response(stream, { headers: { 'Content-Type': 'text/csv', 'X-Next-Cursor': 'next-page' } });
+    const fetchSpy = vi.fn().mockResolvedValueOnce(interrupted).mockResolvedValueOnce(csv);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = apiBlobWithMeta('/groups/demo/export.csv');
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(getConnectionState().reconnectRequired).toBe(true);
+    finishDownload();
+    const { data, headers } = await result;
+    expect(await data.text()).toBe('amount,currency\n100,USD\n');
+    expect(headers?.get('X-Next-Cursor')).toBe('next-page');
+    expect(getConnectionState().reconnectRequired).toBe(false);
+    expect(clone).not.toHaveBeenCalled();
+    expect(text).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { retryAfter: undefined, elapsed: 6000, attempts: 4 },
+    { retryAfter: '2', elapsed: 0, attempts: 1 },
+  ])('reports an interrupted CSV as a network error after $attempts attempt(s)', async ({ retryAfter, elapsed, attempts }) => {
+    const fetchSpy = vi.fn(async () => interruptedCsv(retryAfter));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(apiBlobWithMeta('/groups/demo/export.csv')).rejects.toMatchObject({ code: 'NETWORK_ERROR', networkFailure: true });
+    await vi.advanceTimersByTimeAsync(elapsed);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(attempts);
+    expect(getConnectionState().reconnectRequired).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not retry a transient HEAD response or treat HEAD as a mutation', async () => {
+    const response = new Response(null, { status: 503 });
+    const fetchSpy = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api('/groups', { method: 'HEAD' })).rejects.toMatchObject({ status: 503, code: 'SERVER_ERROR' });
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith('/api/groups', expect.objectContaining({ method: 'HEAD' }));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   const interruptedJson = (status = 200, redirected = false) => {
     const stream = new ReadableStream({ start(controller) { controller.error(new TypeError('body connection reset')); } });
     const response = new Response(stream, { status, headers: { 'Content-Type': 'application/json' } });
