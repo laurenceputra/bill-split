@@ -645,6 +645,13 @@ const releaseLocalLogoutBarrier = (generation: number) => {
 
 const READ_RETRY_DELAYS_MS = [1000, 2000, 3000];
 const TRANSIENT_READ_STATUSES = new Set([408, 429, 502, 503, 504]);
+
+function isUpstreamHardLimit(bodyText: string): boolean {
+  // Treat markup as whitespace so adjacent elements can carry the label and
+  // code without inspecting attributes or parsing an untrusted error page.
+  const text = bodyText.replace(/<!--[\s\S]*?-->|<\/?[a-z](?:[^<>"']|"[^"]*"|'[^']*')*>|&nbsp;/gi, ' ');
+  return /\berror(?:\s+code)?(?:\s*:\s*|\s+)(?:1027|1102)\b/i.test(text);
+}
 const isBrowserOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
 const retryAfterMs = (value: string | null, now: number) => {
   const hint = value?.trim();
@@ -751,7 +758,7 @@ async function apiWithMetaTransport<T>(path: string, init?: RequestInit, expecte
     // intermediary strips its Retry-After. The edge also emits hard limits
     // (daily request quota / worker resource cap) as textual error pages.
     const hardLimit = responseCode === 'RATE_LIMITED' || responseCode === 'RATE_LIMITER_UNAVAILABLE'
-      || (body === null && /\berror(?:\s+code:?)?\s+(?:1027|1102)\b/i.test(bodyText));
+      || (body === null && isUpstreamHardLimit(bodyText));
     if (hardLimit) break;
     await waitForReadRetry(Math.max(0, delay - (Date.now() - failedAt)), signal);
     if (!retryCanDispatch()) break;

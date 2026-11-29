@@ -220,13 +220,29 @@ describe('frontend read transport retries', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('does not retry an identifiable upstream resource cap', async () => {
-    const response = new Response('error code: 1102', { status: 503 });
+  it.each([
+    ['plain text', 'error code: 1102', 'text/plain'],
+    ['HTML', '<h1><span>Error</span><span class="code">1027</span></h1>', 'text/html'],
+  ])('does not retry an identifiable upstream hard limit in %s', async (_format, body, contentType) => {
+    const response = new Response(body, { status: 503, headers: { 'Content-Type': contentType } });
     vi.spyOn(response, 'clone').mockReturnValue(response);
     const fetchSpy = vi.fn().mockResolvedValue(response);
     vi.stubGlobal('fetch', fetchSpy);
     await expect(api('/groups')).rejects.toMatchObject({ status: 503, code: 'SERVER_ERROR' });
     expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it('retries an HTML error page with an unrelated bare code', async () => {
+    const response = new Response('<h1 title="Error 1102">Service unavailable</h1><p>Reference: 1102</p>', {
+      status: 503, headers: { 'Content-Type': 'text/html' },
+    });
+    vi.spyOn(response, 'clone').mockReturnValue(response);
+    const fetchSpy = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(json({ groups: [] }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const result = expect(api('/groups')).resolves.toEqual({ groups: [] });
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it('cancels a queued retry without dispatching another request', async () => {
